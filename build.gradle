@@ -1,0 +1,130 @@
+plugins {
+	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+	id 'maven-publish'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+	archivesName = project.archives_base_name
+}
+
+repositories {
+	// Add repositories to retrieve artifacts from in here.
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+}
+
+// ---------------------------------------------------------------------------
+// See-through totem pop
+// Reads the vanilla totem texture out of the Minecraft jar Loom downloaded,
+// makes a copy with reduced opacity, and adds an item definition that uses it
+// only for the "fixed" display context (the pop animation / item frames).
+// Change the opacity with totem_pop_alpha in gradle.properties (0.0 - 1.0).
+// If the texture cannot be found, nothing is generated and the totem stays
+// opaque (the build still succeeds).
+// ---------------------------------------------------------------------------
+def totemGenDir = layout.buildDirectory.dir('generated/totem').get().asFile
+
+tasks.register('generateTotemPop') {
+	outputs.dir(totemGenDir)
+	inputs.property('alpha', project.findProperty('totem_pop_alpha') ?: '0.65')
+	doLast {
+		double alpha = Double.parseDouble(inputs.properties.alpha.toString())
+		String entry = 'assets/minecraft/textures/item/totem_of_undying.png'
+
+		def candidates = []
+		candidates.addAll(configurations.compileClasspath.files)
+		candidates.addAll(configurations.runtimeClasspath.files)
+		def loomCache = new File(gradle.gradleUserHomeDir, 'caches/fabric-loom')
+		if (loomCache.exists()) {
+			candidates.addAll(fileTree(loomCache) { include '**/*minecraft*.jar'; exclude '**/*sources*' }.files)
+		}
+
+		byte[] png = null
+		for (File f : candidates) {
+			if (!f.name.endsWith('.jar') || !f.exists()) continue
+			try {
+				def zip = new java.util.zip.ZipFile(f)
+				def ze = zip.getEntry(entry)
+				if (ze != null) {
+					png = zip.getInputStream(ze).bytes
+					zip.close()
+					break
+				}
+				zip.close()
+			} catch (Exception ignored) {
+			}
+		}
+
+		if (png == null) {
+			logger.warn("generateTotemPop: could not find ${entry} in any Minecraft jar; the totem pop will stay opaque.")
+			return
+		}
+
+		def img = javax.imageio.ImageIO.read(new ByteArrayInputStream(png))
+		def out = new java.awt.image.BufferedImage(img.width, img.height, java.awt.image.BufferedImage.TYPE_INT_ARGB)
+		for (int y = 0; y < img.height; y++) {
+			for (int x = 0; x < img.width; x++) {
+				int argb = img.getRGB(x, y)
+				int a = (int) Math.round(((argb >>> 24) & 0xFF) * alpha)
+				out.setRGB(x, y, (a << 24) | (argb & 0x00FFFFFF))
+			}
+		}
+
+		def texFile = new File(totemGenDir, 'assets/clientmod/textures/item/totem_pop.png')
+		texFile.parentFile.mkdirs()
+		javax.imageio.ImageIO.write(out, 'png', texFile)
+
+		def itemDef = new File(totemGenDir, 'assets/minecraft/items/totem_of_undying.json')
+		itemDef.parentFile.mkdirs()
+		itemDef.text = '''{
+	"model": {
+		"type": "minecraft:select",
+		"property": "minecraft:display_context",
+		"cases": [
+			{
+				"when": "fixed",
+				"model": { "type": "minecraft:model", "model": "clientmod:item/totem_pop" }
+			}
+		],
+		"fallback": { "type": "minecraft:model", "model": "minecraft:item/totem_of_undying" }
+	}
+}
+'''
+		logger.lifecycle("generateTotemPop: wrote translucent totem texture (alpha ${alpha}).")
+	}
+}
+
+processResources {
+	dependsOn tasks.named('generateTotemPop')
+	from(totemGenDir)
+
+	inputs.property "version", project.version
+
+	filesMatching("fabric.mod.json") {
+		expand "version": inputs.properties.version
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 25
+}
+
+java {
+	withSourcesJar()
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
+}
+
+jar {
+	inputs.property "archivesName", project.base.archivesName
+	from("LICENSE") {
+		rename { "${it}_${inputs.properties.archivesName}" }
+	}
+}
